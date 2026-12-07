@@ -149,7 +149,6 @@ class JobTests(unittest.TestCase):
             key.parent.mkdir()
             key.write_text("test-key")
             if os.name == "nt":
-                env = {**os.environ, "OPENWIKI_TEST_KEY": str(key)}
                 identity = subprocess.check_output(
                     ["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True,
                 )
