@@ -244,8 +244,9 @@ def private_windows_acl(path):
                       ctypes.byref(descriptor))
     try:
         # A null DACL grants all access. An unrecognized ACE is rejected conservatively.
-        if result or not dacl or sid_string(owner) not in trusted:
-            return False
+        require(not result, f"Windows could not read the xAI key ACL (error {result}).")
+        require(bool(dacl), "The xAI key has an unrestricted Windows ACL.")
+        require(sid_string(owner) in trusted, "The xAI key has an unexpected Windows owner.")
         ace_count = ctypes.c_ushort.from_address(dacl.value + 4).value
         for index in range(ace_count):
             ace = pointer()
@@ -254,8 +255,9 @@ def private_windows_acl(path):
             ace_type = ctypes.c_ubyte.from_address(ace.value).value
             if ace_type == 1:  # ACCESS_DENIED_ACE_TYPE
                 continue
-            if ace_type != 0 or sid_string(ace.value + 8) not in trusted:
-                return False
+            require(ace_type == 0, f"The xAI key uses an unsupported Windows access entry (type {ace_type}).")
+            require(sid_string(ace.value + 8) in trusted,
+                    "The xAI key grants Windows access to an account outside the allowed set.")
         return True
     finally:
         if descriptor:

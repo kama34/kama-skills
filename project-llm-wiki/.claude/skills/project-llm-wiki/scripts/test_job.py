@@ -153,13 +153,16 @@ class JobTests(unittest.TestCase):
                     ["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True,
                 )
                 sid = next(csv.reader(identity.strip().splitlines()))[1]
-                subprocess.run(
-                    ["icacls.exe", str(key), "/inheritance:r", "/grant:r", f"*{sid}:F"],
-                    check=True, stdout=subprocess.DEVNULL,
-                )
+                for flags in [("/grant:r", f"*{sid}:F"), ("/inheritance:r",), ("/setowner", f"*{sid}")]:
+                    subprocess.run(["icacls.exe", str(key), *flags], check=True, stdout=subprocess.DEVNULL)
             else:
                 key.chmod(0o600)
-            xai = job.model_environment(project)
+            try:
+                xai = job.model_environment(project)
+            except job.JobError:
+                if os.name == "nt":
+                    subprocess.run(["icacls.exe", str(key)], check=False)
+                raise
             self.assertEqual(xai["OPENAI_COMPATIBLE_BASE_URL"], "https://api.x.ai/v1")
             self.assertEqual(xai["OPENAI_COMPATIBLE_API_KEY"], "test-key")
             if os.name == "nt":
