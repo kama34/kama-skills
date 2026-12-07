@@ -252,6 +252,9 @@ def private_windows_acl(path):
             ace = pointer()
             if not get_ace(dacl, index, ctypes.byref(ace)):
                 return False
+            ace_flags = ctypes.c_ubyte.from_address(ace.value + 1).value
+            if ace_flags & 0x08:  # INHERIT_ONLY_ACE does not grant access to this file.
+                continue
             ace_type = ctypes.c_ubyte.from_address(ace.value).value
             if ace_type == 1:  # ACCESS_DENIED_ACE_TYPE
                 continue
