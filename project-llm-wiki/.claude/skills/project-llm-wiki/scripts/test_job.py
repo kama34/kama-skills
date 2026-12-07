@@ -1,3 +1,4 @@
+import csv
 import importlib.machinery
 import importlib.util
 import json
@@ -149,23 +150,25 @@ class JobTests(unittest.TestCase):
             key.write_text("test-key")
             if os.name == "nt":
                 env = {**os.environ, "OPENWIKI_TEST_KEY": str(key)}
-                set_acl = """
-$ErrorActionPreference = 'Stop'
-$path = $env:OPENWIKI_TEST_KEY
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = [Security.AccessControl.FileSecurity]::new()
-$acl.SetAccessRuleProtection($true, $false)
-$acl.SetOwner($user)
-$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
-Set-Acl -LiteralPath $path -AclObject $acl
-"""
-                subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", set_acl],
-                               check=True, env=env)
+                identity = subprocess.check_output(
+                    ["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True,
+                )
+                sid = next(csv.reader(identity.strip().splitlines()))[1]
+                subprocess.run(
+                    ["icacls.exe", str(key), "/inheritance:r", "/grant:r", f"*{sid}:F"],
+                    check=True, stdout=subprocess.DEVNULL,
+                )
             else:
                 key.chmod(0o600)
             xai = job.model_environment(project)
             self.assertEqual(xai["OPENAI_COMPATIBLE_BASE_URL"], "https://api.x.ai/v1")
             self.assertEqual(xai["OPENAI_COMPATIBLE_API_KEY"], "test-key")
+            if os.name == "nt":
+                subprocess.run(["icacls.exe", str(key), "/grant", "*S-1-1-0:R"],
+                               check=True, stdout=subprocess.DEVNULL)
+                with self.assertRaises(job.JobError):
+                    job.model_environment(project)
+
         with self.assertRaises(job.JobError):
             job.model_environment({"modelProvider": "other"})
 

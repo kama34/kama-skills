@@ -205,7 +205,8 @@ def private_key_file(path):
 $ErrorActionPreference = 'Stop'
 $current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $trusted = @($current, 'S-1-5-18', 'S-1-5-32-544')
-$acl = Get-Acl -LiteralPath $env:OPENWIKI_XAI_KEY_FILE
+$file = [System.IO.FileInfo]::new($env:OPENWIKI_XAI_KEY_FILE)
+$acl = $file.GetAccessControl()
 if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { exit 1 }
 $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
 foreach ($rule in $rules) {
