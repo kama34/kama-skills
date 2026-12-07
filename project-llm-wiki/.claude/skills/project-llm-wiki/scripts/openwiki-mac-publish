@@ -18,7 +18,7 @@ def cmd(*args, binary=False):
 
 
 def git(*args, binary=False):
-    return cmd("git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+    return cmd("git", "-c", f"core.hooksPath={os.devnull}", "-c", "credential.helper=",
                "-c", "credential.helper=!gh auth git-credential", *args, binary=binary)
 
 
@@ -139,7 +139,7 @@ def publish():
             latest(base)
             cmd("gh", "pr", "merge", number, "--repo", repo, "--squash", "--match-head-commit", head)
             final = cmd("gh", "pr", "view", number, "--repo", repo, "--json", "state", "--jq", ".state")
-            require(final == "MERGED", "Wiki PR is queued. A later push or scheduled run will synchronize the Mac.")
+            require(final == "MERGED", "Wiki PR is queued. A later push or scheduled run will synchronize the local copy.")
             return
         if attempt != 30:
             time.sleep(10)

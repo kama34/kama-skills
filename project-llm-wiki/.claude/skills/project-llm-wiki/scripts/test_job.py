@@ -1,7 +1,11 @@
+import csv
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -144,12 +148,53 @@ class JobTests(unittest.TestCase):
             key = self.root / ".openwiki/xai-api-key"
             key.parent.mkdir()
             key.write_text("test-key")
-            key.chmod(0o600)
-            xai = job.model_environment(project)
+            if os.name == "nt":
+                identity = subprocess.check_output(
+                    ["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True,
+                )
+                sid = next(csv.reader(identity.strip().splitlines()))[1]
+                for flags in [("/grant:r", f"*{sid}:F"), ("/inheritance:r",), ("/setowner", f"*{sid}")]:
+                    subprocess.run(["icacls.exe", str(key), *flags], check=True, stdout=subprocess.DEVNULL)
+            else:
+                key.chmod(0o600)
+            try:
+                xai = job.model_environment(project)
+            except job.JobError:
+                if os.name == "nt":
+                    subprocess.run(["icacls.exe", str(key)], check=False)
+                raise
             self.assertEqual(xai["OPENAI_COMPATIBLE_BASE_URL"], "https://api.x.ai/v1")
             self.assertEqual(xai["OPENAI_COMPATIBLE_API_KEY"], "test-key")
+            if os.name == "nt":
+                subprocess.run(["icacls.exe", str(key), "/grant", "*S-1-1-0:R"],
+                               check=True, stdout=subprocess.DEVNULL)
+                with self.assertRaises(job.JobError):
+                    job.model_environment(project)
+
         with self.assertRaises(job.JobError):
             job.model_environment({"modelProvider": "other"})
+
+    def test_file_lock_excludes_a_second_process(self):
+        path = self.root / "job.lock"
+        probe = """
+import os
+import sys
+with open(sys.argv[1], 'a+b') as out:
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            out.seek(0)
+            msvcrt.locking(out.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(1)
+"""
+        command = [sys.executable, "-c", probe, str(path)]
+        with job.lock(path):
+            self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+        self.assertEqual(subprocess.run(command, check=False).returncode, 0)
 
     def test_bad_output_keeps_input_and_baseline(self):
         with patch.object(job, "native", side_effect=lambda r, m, project:(r / "README.md").write_text("BAD")):

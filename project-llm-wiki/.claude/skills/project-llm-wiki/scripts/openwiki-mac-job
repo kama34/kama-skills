@@ -2,21 +2,26 @@
 """Run native OpenWiki against an enrolled main checkout and safely refresh local clones."""
 import contextlib
 import datetime
-import fcntl
+import errno
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import unquote
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 BASE = Path.home() / ".local/share/openwiki-mac"
-BINARY = Path.home() / ".local/bin/openwiki"
 BRIEF = "openwiki/INSTRUCTIONS.md"
 STATE = "openwiki/.mac-source-state.json"
 META = {"openwiki/.last-update.json", "openwiki/.page-manifest.json", STATE}
@@ -32,7 +37,7 @@ def require(condition, message):
 
 
 def git(repo, *args, allow=(0,)):
-    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+    cmd = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false",
            "-c", "credential.https://github.com.helper=", "-c",
            "credential.https://github.com.helper=!gh auth git-credential", *args]
     result = subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -52,7 +57,7 @@ def status_paths(repo):
 def owned(output):
     if output == BRIEF or not output.startswith("openwiki/"):
         return False
-    tail = Path(output).parts[1:]
+    tail = PurePosixPath(output).parts[1:]
     if any(n.startswith(".") for n in tail):
         return output in META or (tail[0] == ".claims" and output.endswith(".json")
                                   and all(not n.startswith(".") for n in tail[1:]))
@@ -60,7 +65,7 @@ def owned(output):
 
 
 def private(path):
-    parts = [part.casefold() for part in Path(path).parts]
+    parts = [part.casefold() for part in PurePosixPath(path).parts]
     name = parts[-1]
     return (any(p in {"local", "private", "secrets", ".git", ".ssh", ".gnupg", ".aws"} for p in parts)
             or name == ".env" or (name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"})
@@ -172,10 +177,94 @@ def safe_origin(repo, identity):
 
 @contextlib.contextmanager
 def lock(path):
-    with path.open("a") as out:
-        os.chmod(path, 0o600)
-        fcntl.flock(out, fcntl.LOCK_EX)
+    with path.open("a+b") as out:
+        if os.name == "nt":
+            out.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(out.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in {32, 33, 36} and exc.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.25)
+        else:
+            os.chmod(path, 0o600)
+            fcntl.flock(out, fcntl.LOCK_EX)
         yield
+
+
+def private_key_file(path):
+    if not path.is_file() or path.is_symlink():
+        return False
+    if os.name != "nt":
+        return path.stat().st_mode & 0o077 == 0
+
+    return private_windows_acl(path)
+
+
+def private_windows_acl(path):
+    # Windows chmod does not restrict reads. Ask Win32 for the actual owner and DACL.
+    import csv
+    import ctypes
+    from ctypes import wintypes
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    release = ctypes.WinDLL("kernel32").LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    pointer = ctypes.c_void_p
+    output = ctypes.POINTER(pointer)
+    security = advapi.GetNamedSecurityInfoW
+    security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, *([output] * 5)]
+    security.restype = wintypes.DWORD
+    to_string = advapi.ConvertSidToStringSidW
+    to_string.argtypes = [pointer, output]
+    to_string.restype = wintypes.BOOL
+    get_ace = advapi.GetAce
+    get_ace.argtypes = [pointer, wintypes.DWORD, output]
+    get_ace.restype = wintypes.BOOL
+
+    def sid_string(sid):
+        value = pointer()
+        if not sid or not to_string(sid, ctypes.byref(value)):
+            return None
+        try:
+            return ctypes.wstring_at(value)
+        finally:
+            release(value)
+
+    user = subprocess.check_output(["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True,
+                                   encoding="utf-8", errors="replace", timeout=10)
+    # The display name can be localized. The SID is always ASCII.
+    current_sid = next(csv.reader(user.strip().splitlines()))[1]
+    trusted = {current_sid, "S-1-5-18", "S-1-5-32-544"}
+    owner, dacl, descriptor = pointer(), pointer(), pointer()
+    result = security(str(path), 1, 5, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                      ctypes.byref(descriptor))
+    try:
+        # A null DACL grants all access. An unrecognized ACE is rejected conservatively.
+        require(not result, f"Windows could not read the xAI key ACL (error {result}).")
+        require(bool(dacl), "The xAI key has an unrestricted Windows ACL.")
+        require(sid_string(owner) in trusted, "The xAI key has an unexpected Windows owner.")
+        ace_count = ctypes.c_ushort.from_address(dacl.value + 4).value
+        for index in range(ace_count):
+            ace = pointer()
+            if not get_ace(dacl, index, ctypes.byref(ace)):
+                return False
+            ace_flags = ctypes.c_ubyte.from_address(ace.value + 1).value
+            if ace_flags & 0x08:  # INHERIT_ONLY_ACE does not grant access to this file.
+                continue
+            ace_type = ctypes.c_ubyte.from_address(ace.value).value
+            if ace_type == 1:  # ACCESS_DENIED_ACE_TYPE
+                continue
+            require(ace_type == 0, f"The xAI key uses an unsupported Windows access entry (type {ace_type}).")
+            require(sid_string(ace.value + 8) in trusted,
+                    "The xAI key grants Windows access to an account outside the allowed set.")
+        return True
+    finally:
+        if descriptor:
+            release(descriptor)
 
 
 def model_environment(project):
@@ -193,13 +282,15 @@ def model_environment(project):
     }
     require(provider in options, "Unknown locally configured model provider.")
     require(provider == "chatgpt" or isinstance(model, str) and bool(model.strip()),
-            "Set a model on this Mac with openwiki-mac-enroll --provider and --model.")
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+            "Set a model on this runner with the enrollment command and --provider/--model.")
+    host_variables = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "USERPROFILE",
+                      "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC", "PATHEXT")
+    env = {k: os.environ[k] for k in host_variables if k in os.environ}
     if provider == "xai":
         key_file = Path.home() / ".openwiki/xai-api-key"
-        require(key_file.is_file() and not key_file.is_symlink() and key_file.stat().st_mode & 0o077 == 0,
-                "Store the xAI API key in ~/.openwiki/xai-api-key with permissions 600.")
-        key = key_file.read_text().strip()
+        require(private_key_file(key_file),
+                "Store the xAI API key in ~/.openwiki/xai-api-key with access restricted to your OS account.")
+        key = key_file.read_text(encoding="utf-8-sig").strip()
         require(bool(key) and not any(ch.isspace() for ch in key), "Invalid xAI API key file.")
         env["OPENAI_COMPATIBLE_API_KEY"] = key
     env.update(options[provider], OPENWIKI_TELEMETRY_DISABLED="1", OPENWIKI_PAGE_CONCURRENCY="1",
@@ -209,13 +300,22 @@ def model_environment(project):
     return env
 
 
+def native_command():
+    if os.name != "nt":
+        return [str(Path.home() / ".local/bin/openwiki")]
+    node = shutil.which("node")
+    entry = Path.home() / ".local/share/openwiki-runtime/app/node_modules/openwiki/dist/cli/cli.js"
+    require(node and entry.is_file(), "Install the local OpenWiki runtime and put Node.js on PATH.")
+    return [node, str(entry)]
+
+
 def native(root, mode, project):
     env = model_environment(project)
     with lock(BASE / "chatgpt.lock"):
-        result = subprocess.run([str(BINARY), "code", mode, "--print"], cwd=root, env=env,
+        result = subprocess.run([*native_command(), "code", mode, "--print"], cwd=root, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode and not (Path.home() / ".openwiki/.env").is_file():
-        raise JobError("Configure the selected model provider on this Mac, then retry.")
+        raise JobError("Configure the selected model provider on this runner, then retry.")
     require(result.returncode == 0, f"Native OpenWiki {mode} exited {result.returncode}. Check the saved provider and model.")
 
 
@@ -304,22 +404,25 @@ def sync(project, config, identity):
     def timeout(signum, frame):
         raise TimeoutError("User checkout did not respond.")
 
-    previous = signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(20)
+    previous = None
+    if sys.platform == "darwin":
+        previous = signal.signal(signal.SIGALRM, timeout)
+        signal.alarm(20)
     try:
         return sync_original(latest, config, identity, new)
     except (TimeoutError, PermissionError, JobError):
         return "latest-synced-user-checkout-skipped"
     finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
+        if previous is not None:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def sync_original(latest, config, identity, new):
     original = Path(config["checkout"])
     if not original.is_dir() or original.resolve() == latest.resolve():
         return "latest-synced"
-    if git_text(original, "rev-parse", "--show-toplevel") != str(original.resolve()) or not safe_origin(original, identity):
+    if Path(git_text(original, "rev-parse", "--show-toplevel")).resolve() != original.resolve() or not safe_origin(original, identity):
         return "latest-synced-user-checkout-skipped"
     if git_text(original, "rev-parse", "--abbrev-ref", "HEAD") != "main" or status_paths(original):
         return "latest-synced-user-checkout-skipped"
@@ -344,7 +447,7 @@ def main():
     require(config.get("repository", "").casefold() == identity.casefold() and config.get("branch") == "main",
             "Repository is not enrolled for main.")
     repo = Path.cwd().resolve()
-    require(git_text(repo, "rev-parse", "--show-toplevel") == str(repo) and safe_origin(repo, identity),
+    require(Path(git_text(repo, "rev-parse", "--show-toplevel")).resolve() == repo and safe_origin(repo, identity),
             "Runner checkout and enrolled repository must match.")
     head = git_text(repo, "rev-parse", "HEAD")
     require(head == git_text(repo, "rev-parse", "refs/remotes/origin/main")
