@@ -1,0 +1,44 @@
+name: Update OpenWiki on Mac
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '47 5 * * *'
+
+concurrency:
+  group: openwiki-mac-main-${{ github.repository_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, ARM64, openwiki-mac]
+    timeout-minutes: 90
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GH_PROMPT_DISABLED: '1'
+    steps:
+      - name: Check out the current main branch with history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create or refresh Wiki pages
+        run: '"$HOME/.local/bin/openwiki-mac-job" run'
+
+      - name: Publish verified Wiki changes
+        run: '"$HOME/.local/bin/openwiki-mac-publish"'
+        env:
+          GH_TOKEN: ${{ secrets.OPENWIKI_PR_TOKEN || github.token }}
+          OPENWIKI_USE_LOCAL_GH: ${{ vars.OPENWIKI_USE_LOCAL_GH }}
+
+      - name: Fast-forward the enrolled copy on this Mac
+        run: '"$HOME/.local/bin/openwiki-mac-job" sync'

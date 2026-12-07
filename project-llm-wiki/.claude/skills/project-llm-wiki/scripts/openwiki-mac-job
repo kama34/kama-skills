@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Run native OpenWiki against an enrolled main checkout and safely refresh local clones."""
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from urllib.parse import unquote
+
+BASE = Path.home() / ".local/share/openwiki-mac"
+BINARY = Path.home() / ".local/bin/openwiki"
+BRIEF = "openwiki/INSTRUCTIONS.md"
+STATE = "openwiki/.mac-source-state.json"
+META = {"openwiki/.last-update.json", "openwiki/.page-manifest.json", STATE}
+
+
+class JobError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise JobError(message)
+
+
+def git(repo, *args, allow=(0,)):
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+           "-c", "credential.https://github.com.helper=", "-c",
+           "credential.https://github.com.helper=!gh auth git-credential", *args]
+    result = subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    require(result.returncode in allow, "Git operation failed (" + args[0] + ").")
+    return result.stdout
+
+
+def git_text(repo, *args):
+    return git(repo, *args).decode().strip()
+
+
+def status_paths(repo):
+    raw = git(repo, "-c", "status.renames=false", "status", "--porcelain=v1", "-z", "-uall")
+    return {os.fsdecode(row[3:]) for row in raw.split(b"\0") if row}
+
+
+def owned(output):
+    if output == BRIEF or not output.startswith("openwiki/"):
+        return False
+    tail = Path(output).parts[1:]
+    if any(n.startswith(".") for n in tail):
+        return output in META or (tail[0] == ".claims" and output.endswith(".json")
+                                  and all(not n.startswith(".") for n in tail[1:]))
+    return output.endswith(".md") and tail[-1].casefold() != "instructions.md"
+
+
+def private(path):
+    parts = [part.casefold() for part in Path(path).parts]
+    name = parts[-1]
+    return (any(p in {"local", "private", "secrets", ".git", ".ssh", ".gnupg", ".aws"} for p in parts)
+            or name == ".env" or (name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"})
+            or name in {"credentials.json", "credentials.yml", "credentials.yaml", "auth.json", ".npmrc", ".pypirc",
+                        "id_rsa", "id_ed25519", "id_ecdsa", ".netrc"}
+            or name.endswith((".key", ".pem", ".p12", ".pfx", ".mobileprovision")))
+
+
+def inventory(repo):
+    ignored = set()
+    ignore = repo / ".openwikiignore"
+    if ignore.is_file() and not ignore.is_symlink():
+        ignored.update(os.fsdecode(p) for p in git(repo, "ls-files", "-ci", "-z", "--exclude-from=.openwikiignore").split(b"\0") if p)
+    entries = {}
+    excluded = set()
+    for row in git(repo, "ls-tree", "-r", "-z", "HEAD").split(b"\0"):
+        if not row:
+            continue
+        meta, name = row.split(b"\t", 1)
+        path = os.fsdecode(name)
+        mode, kind, oid = meta.split()
+        if path.startswith("openwiki/"):
+            require(path == BRIEF or owned(path), "Unknown or unfinished file in generated openwiki directory.")
+            require(kind == b"blob" and mode == b"100644", "Wiki files must be ordinary non-executable files.")
+            if path != BRIEF:
+                continue
+        if mode not in {b"100644", b"100755"} or path in ignored or private(path):
+            excluded.add(path)
+        else:
+            entries[path] = meta
+    require(BRIEF in entries, "A tracked openwiki/INSTRUCTIONS.md is required for enrollment.")
+    h = hashlib.sha256()
+    for path, meta in sorted(entries.items()):
+        h.update(os.fsencode(path) + b"\0" + meta + b"\0")
+    return ({"schema": 1, "sources": h.hexdigest(), "instructions": entries[BRIEF].split()[-1].decode()},
+            set(entries), excluded)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+        json.dump(data, out, sort_keys=True)
+        out.write("\n")
+    os.replace(out.name, path)
+
+
+def verify_wiki(root, allowed):
+    wiki = root / "openwiki"
+    require((wiki / "index.md").is_file() and (wiki / "quickstart.md").is_file()
+            and not (wiki / ".run.json").exists(), "Wiki has no complete index and quickstart.")
+    require(read_json(wiki / ".last-update.json").get("status") == "complete", "Native update is incomplete.")
+    manifest = read_json(wiki / ".page-manifest.json")["pages"]
+    pages = set()
+    for file in wiki.rglob("*"):
+        require(not file.is_symlink(), "Wiki contains a symbolic link.")
+        if not file.is_file():
+            continue
+        rel = file.relative_to(root).as_posix()
+        require(rel == BRIEF or owned(rel), "Unexpected generated file in Wiki.")
+        if file.suffix != ".md" or rel == BRIEF:
+            continue
+        body = file.read_text(encoding="utf-8")
+        require(bool(body.strip()), "Empty generated Markdown page.")
+        # OpenWiki emits standard inline links. Ignore literal examples in code.
+        fence = None
+        for line in body.splitlines():
+            marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+            if marker:
+                if fence is None:
+                    fence = marker[1]
+                elif marker[1].startswith(fence):
+                    fence = None
+                continue
+            if fence or line.startswith("    "):
+                continue
+            prose = re.sub(r"(`+).*?\1", "", line)
+            for match in re.finditer(r"\]\(\s*(?:<([^>]+)>|([^ )]+))(?:\s+\"[^\"]*\")?\)", prose):
+                link = unquote((match[1] or match[2]).split("#")[0].split("?")[0])
+                if not link or re.match(r"(?:[a-zA-Z][\w+.-]*:|//)", link):
+                    continue
+                target = (root / link.lstrip("/") if link.startswith("/") else file.parent / link).resolve()
+                require(root.resolve() in (target, *target.parents) and target.exists(), "Broken local Wiki link.")
+        if file.name.lower() in {"index.md", "log.md"}:
+            continue
+        pages.add("/" + rel)
+        sidecar = wiki / ".claims" / file.relative_to(wiki).with_suffix(".json")
+        claims = read_json(sidecar)
+        require(claims.get("schemaVersion") == 1 and claims.get("claims") and claims.get("verification", {}).get("by"),
+                "Wiki page lacks reconciled native Claims.")
+        for claim in claims["claims"]:
+            require(claim.get("statement") and claim.get("evidence"), "Claim has no statement or evidence.")
+            for evidence in claim["evidence"]:
+                resource = evidence.get("resource", "")
+                require(resource.startswith("repo://") and evidence.get("version"), "Unverified repository evidence.")
+                source = unquote(resource[len("repo://"):].partition("#")[0])
+                require(source in allowed, "Claim points to a missing, private or generated source.")
+    require(pages and pages == set(manifest), "Wiki manifest differs from the generated pages.")
+
+
+def safe_origin(repo, identity):
+    url = git_text(repo, "remote", "get-url", "origin")
+    canonical = {f"https://github.com/{identity}", f"git@github.com:{identity}",
+                 f"ssh://git@github.com/{identity}"}
+    return url.removesuffix(".git").casefold() in {s.casefold() for s in canonical}
+
+
+@contextlib.contextmanager
+def lock(path):
+    with path.open("a") as out:
+        os.chmod(path, 0o600)
+        fcntl.flock(out, fcntl.LOCK_EX)
+        yield
+
+
+def model_environment(project):
+    provider = project.get("modelProvider", "chatgpt")
+    model = project.get("model")
+    options = {
+        "chatgpt": {"OPENWIKI_PROVIDER": "openai-chatgpt"},
+        "anthropic": {"OPENWIKI_PROVIDER": "anthropic", "ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+        "xai": {
+            "OPENWIKI_PROVIDER": "openai-compatible",
+            "OPENAI_COMPATIBLE_BASE_URL": "https://api.x.ai/v1",
+            "OPENAI_COMPATIBLE_AUTH": "api-key",
+            "OPENWIKI_OPENAI_COMPATIBLE_USE_RESPONSES_API": "false",
+        },
+    }
+    require(provider in options, "Unknown locally configured model provider.")
+    require(provider == "chatgpt" or isinstance(model, str) and bool(model.strip()),
+            "Set a model on this Mac with openwiki-mac-enroll --provider and --model.")
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+    if provider == "xai":
+        key_file = Path.home() / ".openwiki/xai-api-key"
+        require(key_file.is_file() and not key_file.is_symlink() and key_file.stat().st_mode & 0o077 == 0,
+                "Store the xAI API key in ~/.openwiki/xai-api-key with permissions 600.")
+        key = key_file.read_text().strip()
+        require(bool(key) and not any(ch.isspace() for ch in key), "Invalid xAI API key file.")
+        env["OPENAI_COMPATIBLE_API_KEY"] = key
+    env.update(options[provider], OPENWIKI_TELEMETRY_DISABLED="1", OPENWIKI_PAGE_CONCURRENCY="1",
+               GIT_TERMINAL_PROMPT="0", CI="true", NO_COLOR="1")
+    if model:
+        env["OPENWIKI_MODEL_ID"] = model
+    return env
+
+
+def native(root, mode, project):
+    env = model_environment(project)
+    with lock(BASE / "chatgpt.lock"):
+        result = subprocess.run([str(BINARY), "code", mode, "--print"], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode and not (Path.home() / ".openwiki/.env").is_file():
+        raise JobError("Configure the selected model provider on this Mac, then retry.")
+    require(result.returncode == 0, f"Native OpenWiki {mode} exited {result.returncode}. Check the saved provider and model.")
+
+
+def generate(repo, state, sources, excluded, mode, project):
+    # The disposable native clone has no ignored/untracked local user files or
+    # Actions git credentials. The upstream may install its own workflow and
+    # agent snippets here. Only checked Wiki outputs travel back to the runner.
+    with tempfile.TemporaryDirectory(prefix="openwiki-native-") as tmp:
+        clone = Path(tmp) / "repo"
+        git(repo, "clone", "--no-local", "--no-checkout", "--no-recurse-submodules", "--", str(repo), str(clone))
+        sha = git_text(repo, "rev-parse", "HEAD")
+        git(clone, "checkout", "--detach", sha)
+        for path in sorted(excluded):
+            file = clone / path
+            if file.is_dir() and not file.is_symlink():
+                file.rmdir()  # uninitialized gitlinks are empty
+            elif file.is_symlink() or file.exists():
+                file.unlink()
+        boundary = clone / ".openwikiignore"
+        with boundary.open("a", encoding="utf-8") as out:
+            out.write("\n/.git/\n")
+        before = status_paths(clone)
+        native(clone, mode, project)
+        after = status_paths(clone)
+        scaffolding = {"AGENTS.md", "CLAUDE.md", ".github/workflows/openwiki-update.yml"}
+        require(all(owned(p) or p in before or p in scaffolding for p in after),
+                "Native OpenWiki edited paths outside its output boundary.")
+        require((clone / BRIEF).read_bytes() == (repo / BRIEF).read_bytes(), "Native OpenWiki modified the author brief.")
+        verify_wiki(clone, sources)
+        require(not status_paths(repo) and git_text(repo, "rev-parse", "HEAD") == sha,
+                "Runner checkout changed during generation; retry required.")
+        for path in sorted(after):
+            if not owned(path) or path == STATE:
+                continue
+            src, dst = clone / path, repo / path
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            elif dst.is_file():
+                dst.unlink()
+        write_json(repo / STATE, state)
+        verify_wiki(repo, sources)
+        require(all(owned(path) for path in status_paths(repo)), "Runner output includes unexpected files.")
+
+
+def run(repo, project=None):
+    require(not status_paths(repo), "Generation requires a clean runner checkout.")
+    state, sources, excluded = inventory(repo)
+    marker = repo / STATE
+    old = read_json(marker) if marker.exists() else {}
+    complete = (repo / "openwiki/quickstart.md").is_file()
+    if old == state and complete:
+        verify_wiki(repo, sources)
+        return "unchanged"
+    rebuild = not complete or old.get("instructions") not in (None, state["instructions"])
+    generate(repo, state, sources, excluded, "--init" if rebuild else "--update", project or {})
+    return "updated"
+
+
+def fast_forward(repo, sha):
+    # Git itself checks concurrent branch moves and overlapping local edits.
+    # --no-overwrite-ignore also protects local ignored build/private inputs.
+    if git_text(repo, "rev-parse", "--abbrev-ref", "HEAD") != "main" or status_paths(repo):
+        return False
+    current = git_text(repo, "rev-parse", "HEAD")
+    if git_text(repo, "merge-base", current, sha) != current:
+        return False
+    git(repo, "merge", "--ff-only", "--no-overwrite-ignore", sha)
+    return True
+
+
+def sync(project, config, identity):
+    latest = project / "latest"
+    remote = f"https://github.com/{identity}.git"
+    if not latest.exists():
+        with tempfile.TemporaryDirectory(dir=project) as tmp:
+            fresh = Path(tmp) / "latest"
+            git(project, "clone", "--branch", "main", "--single-branch", "--no-recurse-submodules", "--", remote, str(fresh))
+            fresh.rename(latest)
+    require(not latest.is_symlink() and safe_origin(latest, identity), "Persistent clone has unexpected origin.")
+    git(latest, "fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main")
+    new = git_text(latest, "rev-parse", "refs/remotes/origin/main")
+    require(fast_forward(latest, new), "Persistent clone changed or diverged; local data preserved.")
+    # macOS can hold the launchd process while it requests access to Documents.
+    # The persistent clone is already up to date at this point.
+    def timeout(signum, frame):
+        raise TimeoutError("User checkout did not respond.")
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(20)
+    try:
+        return sync_original(latest, config, identity, new)
+    except (TimeoutError, PermissionError, JobError):
+        return "latest-synced-user-checkout-skipped"
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def sync_original(latest, config, identity, new):
+    original = Path(config["checkout"])
+    if not original.is_dir() or original.resolve() == latest.resolve():
+        return "latest-synced"
+    if git_text(original, "rev-parse", "--show-toplevel") != str(original.resolve()) or not safe_origin(original, identity):
+        return "latest-synced-user-checkout-skipped"
+    if git_text(original, "rev-parse", "--abbrev-ref", "HEAD") != "main" or status_paths(original):
+        return "latest-synced-user-checkout-skipped"
+    git(original, "fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main")
+    if not fast_forward(original, new):
+        return "latest-synced-user-checkout-skipped"
+    return "latest-and-user-checkout-synced"
+
+
+def main():
+    os.umask(0o077)
+    require(sys.argv[1:] in (["run"], ["sync"]), "Usage: openwiki-mac-job run|sync")
+    action = sys.argv[1]
+    identity = os.environ.get("GITHUB_REPOSITORY", "")
+    event_sha = os.environ.get("GITHUB_SHA", "")
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*/[a-zA-Z0-9_.-]+", identity)
+            and all(s not in {".", ".."} for s in identity.split("/")), "Invalid repository identity.")
+    require(os.environ.get("GITHUB_REF") == "refs/heads/main" and re.fullmatch(r"[0-9a-f]{40,64}", event_sha),
+            "This job requires a main event and its Git SHA.")
+    project = BASE / "projects" / identity
+    config = read_json(project / "project.json")
+    require(config.get("repository", "").casefold() == identity.casefold() and config.get("branch") == "main",
+            "Repository is not enrolled for main.")
+    repo = Path.cwd().resolve()
+    require(git_text(repo, "rev-parse", "--show-toplevel") == str(repo) and safe_origin(repo, identity),
+            "Runner checkout and enrolled repository must match.")
+    head = git_text(repo, "rev-parse", "HEAD")
+    require(head == git_text(repo, "rev-parse", "refs/remotes/origin/main")
+            and git_text(repo, "merge-base", event_sha, head) == event_sha,
+            "Checkout must be the event main SHA or a newer main descendant.")
+    with lock(project / "job.lock"):
+        outcome = "failed"
+        try:
+            outcome = run(repo, config) if action == "run" else sync(project, config, identity)
+        finally:
+            with (project / "events.jsonl").open("a", encoding="utf-8") as out:
+                out.write(json.dumps({"at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "action": action,
+                                      "head": head, "outcome": outcome}) + "\n")
+        print(f"OpenWiki Mac: {outcome}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except JobError as exc:
+        sys.exit(f"OpenWiki Mac: {exc}")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        # Keep paths, native streams, document fragments and credentials out of CI logs.
+        sys.exit(f"OpenWiki Mac: invalid enrollment, wiki data or filesystem state ({type(exc).__name__}).")

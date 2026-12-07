@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+runtime="$HOME/.local/share/openwiki-runtime"
+cd "$runtime/app/node_modules/openwiki"
+exec "$runtime/node/bin/node" --input-type=module <<'JS'
+import { execFileSync } from 'node:child_process';
+import { loginWithChatGPT, codexTokensToEnv } from './dist/agent/openai-chatgpt-oauth.js';
+import { saveOpenWikiEnv } from './dist/config/env.js';
+process.umask(0o077);
+const tokens = await loginWithChatGPT(url => {
+  execFileSync('/usr/bin/open', [url]);
+  console.log('Подтвердите вход в ChatGPT в открытой вкладке.');
+});
+await saveOpenWikiEnv({ ...codexTokensToEnv(tokens), OPENWIKI_PROVIDER: 'openai-chatgpt', OPENWIKI_TELEMETRY_DISABLED: '1' });
+console.log('OpenWiki сохранила вход в ChatGPT локально.');
+JS

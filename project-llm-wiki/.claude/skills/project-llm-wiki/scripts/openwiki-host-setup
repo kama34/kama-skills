@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+bin="$HOME/.local/bin"
+case "${1:-}" in
+  codex)  command=codex; location="$HOME/.agents/skills"; integration=codex ;;
+  claude) command=claude; location="$HOME/.claude/skills"; integration=claude ;;
+  cursor) command=cursor-agent; location="$HOME/.cursor/skills"; integration=cursor ;;
+  grok)   command=grok; location="$HOME/.grok/skills"; integration=grok ;;
+  *) echo "Usage: openwiki-host-setup codex|claude|cursor|grok [--login]" >&2; exit 2 ;;
+esac
+[ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = "--login" ]; } || exit 2
+command -v "$command" >/dev/null
+if [ "$#" -eq 2 ]; then
+  case "$1" in
+    codex)  codex login ;;
+    claude) claude auth login --claudeai ;;
+    cursor) cursor-agent login ;;
+    grok)   grok login --oauth ;;
+  esac
+fi
+if [ "$integration" = grok ]; then
+  grok mcp add --scope user openwiki -- "$bin/openwiki" mcp
+  mkdir -p "$location/openwiki"
+  install -m 644 "$HOME/.local/share/openwiki-runtime/app/node_modules/openwiki/integrations/openwiki/SKILL.md" "$location/openwiki/SKILL.md"
+else
+  "$bin/openwiki" integrations install "$integration"
+fi
+mkdir -p "$location/project-llm-wiki"
+install -m 644 "$HOME/.local/share/openwiki-mac/toolkit/SKILL.md" "$location/project-llm-wiki/SKILL.md"

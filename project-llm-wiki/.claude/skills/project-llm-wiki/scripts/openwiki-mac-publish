@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Commit verified Wiki outputs in the runner checkout and merge their pull request."""
+
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+import time
+
+BRANCH = "openwiki/update"
+METADATA = {".last-update.json", ".page-manifest.json", ".mac-source-state.json"}
+
+
+def cmd(*args, binary=False):
+    data = subprocess.check_output(args)
+    return data if binary else data.decode().strip()
+
+
+def git(*args, binary=False):
+    return cmd("git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+               "-c", "credential.helper=!gh auth git-credential", *args, binary=binary)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def paths(data):
+    return {os.fsdecode(name) for name in data.split(b"\0") if name}
+
+
+def generated(name):
+    parts = PurePosixPath(name).parts
+    if len(parts) < 2 or parts[0] != "openwiki" or name.casefold() == "openwiki/instructions.md":
+        return False
+    if parts[1] == ".claims":
+        return len(parts) > 2 and parts[-1].endswith(".json")
+    if len(parts) == 2 and parts[1] in METADATA:
+        return True
+    return parts[-1].endswith(".md") and all(not p.startswith(".") for p in parts[1:])
+
+
+def validate(names):
+    for name in sorted(names):
+        require(generated(name), f"Unexpected Wiki output: {name!r}")
+        path = Path(name)
+        require(not any(p.is_symlink() for p in (path, *path.parents)), f"Symlink: {name!r}")
+        require(not path.exists() or path.is_file(), f"Not a regular file: {name!r}")
+
+
+def remote_head(ref):
+    line = git("ls-remote", "--refs", "origin", "refs/heads/" + ref)
+    return line.split()[0] if line else ""
+
+
+def latest(base):
+    require(remote_head("main") == base, "main advanced. A subsequent run will rebuild from the new revision.")
+
+
+def pull(repo):
+    result = json.loads(cmd("gh", "pr", "list", "--repo", repo, "--state", "open",
+                            "--head", BRANCH, "--base", "main", "--json",
+                            "number,isCrossRepository,headRefOid"))
+    result = [p for p in result if not p["isCrossRepository"]]
+    require(len(result) <= 1, "Multiple eligible Wiki pull requests.")
+    return result[0] if result else None
+
+
+def publish():
+    repo = os.environ["GITHUB_REPOSITORY"]
+    require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Expected a workflow on main.")
+    require(os.environ.get("GITHUB_ACTIONS") == "true", "Expected a GitHub Actions job.")
+    require(git("remote", "get-url", "origin").removesuffix(".git").casefold()
+            == ("https://github.com/" + repo).casefold(), "Checkout origin does not match the workflow.")
+    if os.environ.get("OPENWIKI_USE_LOCAL_GH", "").lower() == "true":
+        for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+            os.environ.pop(key, None)
+    base = git("rev-parse", "HEAD")
+    changed = paths(git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", binary=True))
+    changed |= paths(git("ls-files", "--others", "--exclude-standard", "-z", binary=True))
+    validate(changed)
+    latest(base)
+    if not changed:
+        print("Wiki is current. No commit or pull request.")
+        return
+
+    git("checkout", "--detach", "--quiet", base)
+    git("add", "-A", "--", "openwiki")
+    staged = paths(git("diff", "--cached", "--no-renames", "--name-only", "-z", binary=True))
+    require(staged == changed, "Staged files differ from validated Wiki outputs.")
+    for entry in git("ls-files", "--stage", "-z", "--", "openwiki", binary=True).split(b"\0"):
+        if entry:
+            header, raw_name = entry.split(b"\t", 1)
+            if os.fsdecode(raw_name) in staged:
+                require(header.startswith(b"100644 "), "Generated Wiki files must be regular non-executable files.")
+    marker = f"OpenWiki-Generated-For: {repo}"
+    old = remote_head(BRANCH)
+    if old:
+        git("fetch", "--quiet", "origin", "refs/heads/" + BRANCH)
+        require(git("rev-parse", "FETCH_HEAD") == old, "Wiki branch advanced. Retry.")
+        require(marker in git("show", "-s", "--format=%B", old).splitlines(),
+                "Reserved Wiki branch contains a commit owned by another workflow or user.")
+        previous = paths(git("diff", "--no-renames", "--name-only", "-z", old + "^", old, binary=True))
+        require(all(generated(n) for n in previous), "Reserved Wiki branch contains non-Wiki files.")
+    if old and git("rev-parse", old + "^") == base and git("rev-parse", old + "^{tree}") == git("write-tree"):
+        head = old
+        git("checkout", "--detach", "--quiet", head)
+    else:
+        git("-c", "user.name=OpenWiki", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "-c", "commit.gpgSign=false", "commit", "-q", "-m", "docs: refresh OpenWiki", "-m", marker)
+        head = git("rev-parse", "HEAD")
+        latest(base)
+        git("push", "--force-with-lease=refs/heads/" + BRANCH + ":" + old,
+            "origin", head + ":refs/heads/" + BRANCH)
+
+    # Restore the checkout revision expected by the local synchronization step.
+    git("checkout", "--detach", "--quiet", base)
+    pr = pull(repo)
+    if not pr:
+        cmd("gh", "pr", "create", "--repo", repo, "--head", BRANCH, "--base", "main",
+            "--title", "docs: refresh OpenWiki",
+            "--body", "Generated Wiki pages and source metadata from main. The author’s Wiki instructions are preserved.")
+        pr = pull(repo)
+    require(pr and pr["headRefOid"] == head, "Pull request head differs from the verified Wiki commit.")
+    number = str(pr["number"])
+    print(f"Wiki PR: https://github.com/{repo}/pull/{number}", flush=True)
+    # Give required checks time to start and finish. Do not approve, bypass or queue a stale PR.
+    for attempt in range(31):
+        latest(base)
+        state = json.loads(cmd("gh", "pr", "view", number, "--repo", repo, "--json",
+                               "state,headRefOid,mergeStateStatus"))
+        require(state["headRefOid"] == head, "The Wiki PR was changed during validation.")
+        if state["state"] == "MERGED":
+            return
+        require(state["state"] == "OPEN", "Wiki PR is no longer open.")
+        if state["mergeStateStatus"] == "CLEAN":
+            latest(base)
+            cmd("gh", "pr", "merge", number, "--repo", repo, "--squash", "--match-head-commit", head)
+            final = cmd("gh", "pr", "view", number, "--repo", repo, "--json", "state", "--jq", ".state")
+            require(final == "MERGED", "Wiki PR is queued. A later push or scheduled run will synchronize the Mac.")
+            return
+        if attempt != 30:
+            time.sleep(10)
+    raise RuntimeError("Wiki PR awaits required checks or approval. A later run will retry.")
+
+
+if __name__ == "__main__":
+    try:
+        publish()
+    except (RuntimeError, subprocess.CalledProcessError, KeyError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
