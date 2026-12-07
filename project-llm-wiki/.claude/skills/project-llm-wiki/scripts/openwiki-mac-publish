@@ -62,7 +62,7 @@ def latest(base):
 def pull(repo):
     result = json.loads(cmd("gh", "pr", "list", "--repo", repo, "--state", "open",
                             "--head", BRANCH, "--base", "main", "--json",
-                            "number,isCrossRepository,headRefOid"))
+                            "number,isCrossRepository"))
     result = [p for p in result if not p["isCrossRepository"]]
     require(len(result) <= 1, "Multiple eligible Wiki pull requests.")
     return result[0] if result else None
@@ -122,27 +122,35 @@ def publish():
         cmd("gh", "pr", "create", "--repo", repo, "--head", BRANCH, "--base", "main",
             "--title", "docs: refresh OpenWiki",
             "--body", "Generated Wiki pages and source metadata from main. The author’s Wiki instructions are preserved.")
-        pr = pull(repo)
-    require(pr and pr["headRefOid"] == head, "Pull request head differs from the verified Wiki commit.")
-    number = str(pr["number"])
-    print(f"Wiki PR: https://github.com/{repo}/pull/{number}", flush=True)
-    # Give required checks time to start and finish. Do not approve, bypass or queue a stale PR.
+    number = None
+    verified_head_visible = False
+    # GitHub's PR view can lag behind a Git push. Keep checking the actual ref while waiting.
     for attempt in range(31):
         latest(base)
-        state = json.loads(cmd("gh", "pr", "view", number, "--repo", repo, "--json",
-                               "state,headRefOid,mergeStateStatus"))
-        require(state["headRefOid"] == head, "The Wiki PR was changed during validation.")
-        if state["state"] == "MERGED":
-            return
-        require(state["state"] == "OPEN", "Wiki PR is no longer open.")
-        if state["mergeStateStatus"] == "CLEAN":
-            latest(base)
-            cmd("gh", "pr", "merge", number, "--repo", repo, "--squash", "--match-head-commit", head)
-            final = cmd("gh", "pr", "view", number, "--repo", repo, "--json", "state", "--jq", ".state")
-            require(final == "MERGED", "Wiki PR is queued. A later push or scheduled run will synchronize the local copy.")
-            return
+        require(remote_head(BRANCH) == head, "Wiki branch advanced during validation. Retry.")
+        if number is None:
+            pr = pr or pull(repo)
+            if pr:
+                number = str(pr["number"])
+                print(f"Wiki PR: https://github.com/{repo}/pull/{number}", flush=True)
+        if number is not None:
+            state = json.loads(cmd("gh", "pr", "view", number, "--repo", repo, "--json",
+                                   "state,headRefOid,mergeStateStatus"))
+            if state["headRefOid"] == head:
+                verified_head_visible = True
+                if state["state"] == "MERGED":
+                    return
+                require(state["state"] == "OPEN", "Wiki PR is no longer open.")
+                if state["mergeStateStatus"] == "CLEAN":
+                    latest(base)
+                    require(remote_head(BRANCH) == head, "Wiki branch advanced during validation. Retry.")
+                    cmd("gh", "pr", "merge", number, "--repo", repo, "--squash", "--match-head-commit", head)
+                    final = cmd("gh", "pr", "view", number, "--repo", repo, "--json", "state", "--jq", ".state")
+                    require(final == "MERGED", "Wiki PR is queued. A later push or scheduled run will synchronize the local copy.")
+                    return
         if attempt != 30:
             time.sleep(10)
+    require(verified_head_visible, "GitHub has not reported the verified Wiki commit. A later run will retry.")
     raise RuntimeError("Wiki PR awaits required checks or approval. A later run will retry.")
 
 
