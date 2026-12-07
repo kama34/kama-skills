@@ -31,6 +31,7 @@ Each skill directory serves dual purpose: **skill source** (in `.claude/skills/`
 | Slidegen Image Presenter | `slidegen/` | `/slidegen` |
 | SlideCraft (Two-Layer Presentations) | `slidecraft/` | `/slidecraft` |
 | LLM Wiki Projects | `llm-wiki-projects/` | `/wiki` |
+| Project LLM Wiki | `project-llm-wiki/` | Create an LLM Wiki |
 
 ## Working with Skills
 

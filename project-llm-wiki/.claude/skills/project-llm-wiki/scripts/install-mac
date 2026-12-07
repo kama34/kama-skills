@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+[ "$(uname -sm)" = "Darwin arm64" ] || { echo "Требуется macOS arm64."; exit 1; }
+for dep in gh git python3; do command -v "$dep" >/dev/null || { echo "Нужна команда $dep"; exit 1; }; done
+src=$(cd "$(dirname "$0")" && pwd)
+runtime="$HOME/.local/share/openwiki-runtime"
+bin="$HOME/.local/bin"
+templates="$HOME/.local/share/openwiki-mac/toolkit"
+mkdir -p "$runtime" "$bin" "$templates"
+version=node-v22.23.5-darwin-arm64
+digest=e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d
+if ! [ -x "$runtime/$version/bin/node" ]; then
+  stage=$(mktemp -d "$runtime/.install.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  curl -fsSL --retry 3 "https://nodejs.org/dist/v22.23.5/$version.tar.gz" -o "$stage/node.tar.gz"
+  echo "$digest  $stage/node.tar.gz" | shasum -a 256 -c -
+  tar -xzf "$stage/node.tar.gz" -C "$stage"
+  mv "$stage/$version" "$runtime/"
+fi
+ln -sfn "$version" "$runtime/node"
+export PATH="$runtime/node/bin:$bin:$PATH"
+npm install --prefix "$runtime/app" openwiki@0.9.0 --no-audit --no-fund
+for tool in openwiki openwiki-mac-job openwiki-mac-login openwiki-mac-publish openwiki-mac-enroll openwiki-host-setup; do
+  install -m 755 "$src/$tool" "$bin/$tool"
+done
+install -m 644 "$src/openwiki-update.yml" "$templates/openwiki-update.yml"
+install -m 644 "$src/../SKILL.md" "$templates/SKILL.md"
+if [ "$#" -eq 0 ]; then
+  set -- codex
+fi
+for host do
+  "$bin/openwiki-host-setup" "$host"
+done

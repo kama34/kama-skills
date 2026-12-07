@@ -1,0 +1,5 @@
+#!/bin/sh
+runtime="$HOME/.local/share/openwiki-runtime"
+export OPENWIKI_TELEMETRY_DISABLED=1
+export PATH="$runtime/node/bin:$PATH"
+exec "$runtime/app/node_modules/.bin/openwiki" "$@"
