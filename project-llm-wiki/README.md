@@ -4,7 +4,7 @@
 
 Ask your coding agent to **“Create an LLM Wiki in this project.”** The skill turns repository code and documents into a structured Markdown knowledge base with topic pages, navigation, and links to original evidence.
 
-For an eligible GitHub repository, the same request sets up automatic maintenance. A PR merge into `main` queues a job on your computer. OpenWiki refreshes affected pages and opens a verified Wiki PR. Repository rules govern whether it can merge automatically. A repeat on the same sources skips generation. The queue and scheduled checks catch up after the runner returns online.
+For an eligible GitHub repository, the same request sets up automatic maintenance. A PR merge into `main` queues a job on your computer. OpenWiki refreshes affected pages and opens a verified Wiki PR. When repository rules permit automatic merges, the standard `openwiki-mac-publish` step merges the verified Wiki PR. To switch an existing review-only workflow, replace its PR-only publisher in the workflow. `OPENWIKI_USE_LOCAL_GH=true` selects the local GitHub CLI credentials. Verify the resulting PR is merged and that `main` contains the refreshed pages and the source snapshot. A repeat on the same sources skips generation. The queue and scheduled checks catch up after the runner returns online.
 
 ## Install
 
