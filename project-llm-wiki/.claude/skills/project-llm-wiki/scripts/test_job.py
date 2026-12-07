@@ -1,7 +1,10 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -144,12 +147,49 @@ class JobTests(unittest.TestCase):
             key = self.root / ".openwiki/xai-api-key"
             key.parent.mkdir()
             key.write_text("test-key")
-            key.chmod(0o600)
+            if os.name == "nt":
+                env = {**os.environ, "OPENWIKI_TEST_KEY": str(key)}
+                set_acl = """
+$ErrorActionPreference = 'Stop'
+$path = $env:OPENWIKI_TEST_KEY
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.FileSecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+$acl.SetOwner($user)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+Set-Acl -LiteralPath $path -AclObject $acl
+"""
+                subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", set_acl],
+                               check=True, env=env)
+            else:
+                key.chmod(0o600)
             xai = job.model_environment(project)
             self.assertEqual(xai["OPENAI_COMPATIBLE_BASE_URL"], "https://api.x.ai/v1")
             self.assertEqual(xai["OPENAI_COMPATIBLE_API_KEY"], "test-key")
         with self.assertRaises(job.JobError):
             job.model_environment({"modelProvider": "other"})
+
+    def test_file_lock_excludes_a_second_process(self):
+        path = self.root / "job.lock"
+        probe = """
+import os
+import sys
+with open(sys.argv[1], 'a+b') as out:
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            out.seek(0)
+            msvcrt.locking(out.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(1)
+"""
+        command = [sys.executable, "-c", probe, str(path)]
+        with job.lock(path):
+            self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+        self.assertEqual(subprocess.run(command, check=False).returncode, 0)
 
     def test_bad_output_keeps_input_and_baseline(self):
         with patch.object(job, "native", side_effect=lambda r, m, project:(r / "README.md").write_text("BAD")):

@@ -1,0 +1,61 @@
+name: Update OpenWiki on this computer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '47 5 * * *'
+
+concurrency:
+  group: openwiki-mac-main-${{ github.repository_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, openwiki-local]
+    timeout-minutes: 90
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GH_PROMPT_DISABLED: '1'
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Select the installed Python interpreter
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "OPENWIKI_PYTHON=python" >> "$GITHUB_ENV"
+          else
+            echo "OPENWIKI_PYTHON=python3" >> "$GITHUB_ENV"
+          fi
+      - name: Check out the current main branch with history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create or refresh Wiki pages
+        run: >-
+          "$OPENWIKI_PYTHON" -c 'from pathlib import Path; import runpy;
+          runpy.run_path(str(Path.home() / ".local/bin/openwiki-mac-job"), run_name="__main__")' run
+
+      - name: Publish verified Wiki changes
+        run: >-
+          "$OPENWIKI_PYTHON" -c 'from pathlib import Path; import runpy;
+          runpy.run_path(str(Path.home() / ".local/bin/openwiki-mac-publish"), run_name="__main__")'
+        env:
+          GH_TOKEN: ${{ secrets.OPENWIKI_PR_TOKEN || github.token }}
+          OPENWIKI_USE_LOCAL_GH: ${{ vars.OPENWIKI_USE_LOCAL_GH }}
+
+      - name: Fast-forward the enrolled local copy
+        run: >-
+          "$OPENWIKI_PYTHON" -c 'from pathlib import Path; import runpy;
+          runpy.run_path(str(Path.home() / ".local/bin/openwiki-mac-job"), run_name="__main__")' sync
