@@ -1,0 +1,10 @@
+*
+!.gitignore
+!README.md
+!README.ru.md
+!.claude/
+!.claude/skills/
+!.claude/skills/frontend-design-astra/
+!.claude/skills/frontend-design-astra/SKILL.md
+!.claude/skills/frontend-design-astra/agents/
+!.claude/skills/frontend-design-astra/agents/openai.yaml
