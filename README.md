@@ -15,6 +15,7 @@ Community-driven collection of **skills** for [Claude Code](https://docs.anthrop
 | **[llm-wiki-projects](./llm-wiki-projects/)** | Create and maintain Obsidian-like LLM Wiki project knowledge bases with source provenance, maps, dashboards, and validation. | Advanced |
 | **[project-llm-wiki](./project-llm-wiki/)** | Create a structured, source-linked project Wiki and keep it current automatically after merges into `main`. | Intermediate |
 | **[telegram-chat-reader](./telegram-chat-reader/)** | Read one selected Telegram chat on macOS, Windows, or Linux. Includes guided setup for your own Telegram account. | Intermediate |
+| **[frontend-design-astra](./frontend-design-astra/)** | Build responsive interfaces for comparing options and completing tasks. Check the user journey at desktop and phone widths. | Intermediate |
 
 ## What Are Skills?
 
